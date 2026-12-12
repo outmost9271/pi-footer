@@ -1,6 +1,6 @@
 {
   "name": "pi-footer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Shared terminal footer for Pi extensions",
   "type": "module",
   "license": "MIT",

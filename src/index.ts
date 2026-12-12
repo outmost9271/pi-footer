@@ -2,7 +2,10 @@ import { homedir } from "node:os";
 import { isAbsolute, relative, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { arrange, clean, parseSnapshot, REQUEST, UPDATE, type Group, type Segment, type Snapshot } from "./layout.ts";
+import {
+  arrange, chooseRow, clean, parseRows, parseSnapshot, REQUEST, ROWS, UPDATE,
+  type DetailRow, type Group, type Segment, type Snapshot,
+} from "./layout.ts";
 
 type Footer = NonNullable<Parameters<ExtensionContext["ui"]["setFooter"]>[0]>;
 type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: { total: number } };
@@ -10,7 +13,7 @@ const fmt = (n: number) => n < 1_000 ? String(n) : n < 10_000 ? `${(n / 1_000).t
   : n < 1_000_000 ? `${Math.round(n / 1_000)}k` : n < 10_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : `${Math.round(n / 1_000_000)}M`;
 const keyOf = (model: ExtensionContext["model"]) => model ? `${model.provider}/${model.id}` : undefined;
 
-function makeFooter(ctx: ExtensionContext, select: () => { primary?: Snapshot; extra: Group[] },
+function makeFooter(ctx: ExtensionContext, select: () => { primary?: Snapshot; extra: Group[]; rows: DetailRow[] },
                     auto: () => boolean, connect: (request?: () => void) => void): Footer {
   return (tui, theme, data) => {
     const off = data.onBranchChange(() => tui.requestRender());
@@ -65,7 +68,7 @@ function makeFooter(ctx: ExtensionContext, select: () => { primary?: Snapshot; e
       invalidate() { count = -1; },
       render(width) {
         if (width <= 0) return [];
-        const { primary, extra } = select();
+        const { primary, extra, rows } = select();
         const badges = arrange(width, visibleWidth, drawGroups(primary?.groups ?? []), drawGroups(extra));
         const cwd = ctx.sessionManager.getCwd();
         const rel = relative(homedir(), cwd);
@@ -94,6 +97,10 @@ function makeFooter(ctx: ExtensionContext, select: () => { primary?: Snapshot; e
         const lines = [align(location, badges.heading, width),
           ...badges.overflow.map(row => primary ? align("", row, width) : truncateToWidth(row, width, "…")),
           align(deepseek && !fits(stats, chosen) ? money : stats, theme.fg("dim", chosen), width)];
+        for (const row of rows) {
+          const { head, tail } = chooseRow(width, visibleWidth, row, paint);
+          lines.push(align(head, tail, width));
+        }
         const statuses = [...data.getExtensionStatuses()].sort(([a], [b]) => a.localeCompare(b));
         if (statuses.length) lines.push(truncateToWidth(statuses.map(([, text]) => clean(text)).join(" "), width, "…"));
         return lines;
@@ -104,6 +111,7 @@ function makeFooter(ctx: ExtensionContext, select: () => { primary?: Snapshot; e
 
 export default function sharedFooter(pi: ExtensionAPI) {
   const snapshots = new Map<string, Snapshot>();
+  const detail = new Map<string, DetailRow[]>();
   let context: ExtensionContext | undefined;
   let model: string | undefined;
   let mounted = false;
@@ -114,12 +122,12 @@ export default function sharedFooter(pi: ExtensionAPI) {
     const extra = applicable.filter(snapshot => snapshot !== primary)
       .sort((a, b) => a.source === "agy" ? -1 : b.source === "agy" ? 1 : a.source.localeCompare(b.source))
       .flatMap(snapshot => snapshot.groups);
-    return { primary, extra };
+    return { primary, extra, rows: [...detail.values()].flat() };
   };
   const update = () => {
     if (!context) return;
     const view = select();
-    const active = Boolean(view.primary || view.extra.length);
+    const active = Boolean(view.primary || view.extra.length || view.rows.length);
     if (active && !mounted) {
       mounted = true;
       context.ui.setFooter(makeFooter(context, select, () => pi.getSettings().compaction?.enabled !== false,
@@ -130,6 +138,14 @@ export default function sharedFooter(pi: ExtensionAPI) {
     }
     render?.();
   };
+  pi.events.on(ROWS, (payload) => {
+    const parsed = parseRows(payload);
+    if (!parsed) return;
+    if (parsed.rows.length) detail.set(parsed.source, parsed.rows);
+    else detail.delete(parsed.source);
+    pi.events.emit(`${ROWS}:ack`, parsed.source);
+    update();
+  });
   pi.events.on(UPDATE, (payload) => {
     const snapshot = parseSnapshot(payload);
     if (!snapshot) return;
@@ -155,6 +171,7 @@ export default function sharedFooter(pi: ExtensionAPI) {
     context = undefined;
     model = undefined;
     snapshots.clear();
+    detail.clear();
     if (mounted) current?.ui.setFooter(undefined);
     mounted = false;
     render = undefined;
